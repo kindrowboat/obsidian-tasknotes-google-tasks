@@ -11,3 +11,69 @@
 .tngt-indent {
 	padding-left: var(--size-4-6);
 }
+
+/* A suggested name in a setting's hint: selectable, and click to copy. */
+.tngt-copy {
+	cursor: pointer;
+	user-select: text;
+}
+
+/* Names and hints in this plugin's settings can be selected and copied. Buttons, toggles and fields are not touched. */
+.tngt-settings .setting-item-name,
+.tngt-settings .setting-item-description,
+.tngt-settings p {
+	-webkit-user-select: text;
+	user-select: text;
+}
+
+/* Status bar: clickable, with a small icon and a tone. */
+.tngt-subheading {
+	margin: var(--size-4-4) 0 var(--size-4-1);
+	color: var(--text-normal);
+	font-size: var(--font-ui-medium);
+	font-weight: var(--font-semibold);
+}
+
+.tngt-status {
+	cursor: pointer;
+	display: inline-flex;
+	align-items: center;
+	gap: var(--size-2-2);
+}
+
+.tngt-status-icon {
+	display: inline-flex;
+}
+
+.tngt-status-icon svg {
+	width: var(--icon-xs);
+	height: var(--icon-xs);
+}
+
+.tngt-tone-muted {
+	color: var(--text-faint);
+}
+
+.tngt-tone-warn {
+	color: var(--text-warning);
+}
+
+.tngt-tone-error {
+	color: var(--text-error);
+}
+
+.tngt-spin svg {
+	animation: tngt-spin 1.2s linear infinite;
+}
+
+@keyframes tngt-spin {
+	to {
+		transform: rotate(360deg);
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.tngt-spin svg {
+		animation: none;
+	}
+}

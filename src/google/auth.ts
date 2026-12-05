@@ -1,4 +1,5 @@
 import { Platform, requestUrl } from "obsidian";
+import { isInvalidGrant, SignInCancelledError, SignInEndedError, signInEndedMessage } from "./authErrors";
 
 /**
  * Google OAuth 2.0 for installed apps: authorization code + PKCE with a
@@ -23,6 +24,8 @@ export interface TokenSet {
 	refreshToken: string;
 	/** Epoch ms after which the access token should be treated as expired. */
 	expiresAt: number;
+	/** Epoch ms of the sign-in that produced the refresh token. Missing for sign-ins from older versions. */
+	issuedAt?: number;
 }
 
 function base64Url(bytes: Uint8Array): string {
@@ -42,6 +45,13 @@ async function pkceChallenge(verifier: string): Promise<string> {
 	return base64Url(new Uint8Array(digest));
 }
 
+/** A refused call to Google's token endpoint, with the status and body so callers can tell why. */
+class TokenEndpointError extends Error {
+	constructor(public status: number, public body: unknown, message: string) {
+		super(message);
+	}
+}
+
 async function postForm(url: string, body: Record<string, string>): Promise<Record<string, unknown>> {
 	const res = await requestUrl({
 		url,
@@ -52,13 +62,16 @@ async function postForm(url: string, body: Record<string, string>): Promise<Reco
 	});
 	if (res.status >= 400) {
 		const detail = typeof res.json === "object" && res.json ? JSON.stringify(res.json) : res.text;
-		throw new Error(`Google token endpoint returned ${res.status}: ${detail}`);
+		throw new TokenEndpointError(res.status, res.json, `Google token endpoint returned ${res.status}: ${detail}`);
 	}
 	return res.json as Record<string, unknown>;
 }
 
-/** Run the interactive browser sign-in and return a fresh token set. */
-export async function signIn(client: OAuthClient): Promise<TokenSet> {
+/**
+ * Run the interactive browser sign-in and return a fresh token set.
+ * Closing the browser tab tells us nothing, so the caller passes a `signal` to stop waiting.
+ */
+export async function signIn(client: OAuthClient, signal?: AbortSignal): Promise<TokenSet> {
 	if (!Platform.isDesktopApp) {
 		throw new Error("Signing in to Google requires the Obsidian desktop app. Sign in there; the tokens sync with your plugin settings.");
 	}
@@ -72,6 +85,16 @@ export async function signIn(client: OAuthClient): Promise<TokenSet> {
 
 	const { code, redirectUri } = await new Promise<{ code: string; redirectUri: string }>((resolve, reject) => {
 		let redirectUri = "";
+		const stop = () => {
+			clearTimeout(timer);
+			signal?.removeEventListener("abort", onAbort);
+			server.close();
+			(server as { closeAllConnections?: () => void }).closeAllConnections?.();
+		};
+		const onAbort = () => {
+			stop();
+			reject(new SignInCancelledError());
+		};
 		const server = http.createServer((req, res) => {
 			const url = new URL(req.url ?? "/", redirectUri || "http://127.0.0.1");
 			const err = url.searchParams.get("error");
@@ -90,17 +113,21 @@ export async function signIn(client: OAuthClient): Promise<TokenSet> {
 						: `<h1>Sign-in failed.</h1><p>${err ?? "State mismatch"}</p>`) +
 					`</body>`,
 			);
-			clearTimeout(timer);
-			server.close();
+			stop();
 			if (err) reject(new Error(`Google sign-in failed: ${err}`));
 			else if (gotState !== state) reject(new Error("Google sign-in failed: state mismatch."));
 			else resolve({ code: gotCode as string, redirectUri });
 		});
 		const timer = setTimeout(() => {
-			server.close();
+			stop();
 			reject(new Error("Google sign-in timed out."));
 		}, LOGIN_TIMEOUT_MS);
-		server.on("error", reject);
+		if (signal?.aborted) return onAbort();
+		signal?.addEventListener("abort", onAbort);
+		server.on("error", (e) => {
+			stop();
+			reject(e);
+		});
 		server.listen(0, "127.0.0.1", () => {
 			const addr = server.address();
 			const port = typeof addr === "object" && addr ? addr.port : 0;
@@ -134,21 +161,32 @@ export async function signIn(client: OAuthClient): Promise<TokenSet> {
 		accessToken: json.access_token as string,
 		refreshToken,
 		expiresAt: Date.now() + ((json.expires_in as number) - 60) * 1000,
+		issuedAt: Date.now(),
 	};
 }
 
 export async function refresh(client: OAuthClient, tokens: TokenSet): Promise<TokenSet> {
-	const json = await postForm(TOKEN_URL, {
-		client_id: client.clientId,
-		client_secret: client.clientSecret,
-		refresh_token: tokens.refreshToken,
-		grant_type: "refresh_token",
-	});
+	let json: Record<string, unknown>;
+	try {
+		json = await postForm(TOKEN_URL, {
+			client_id: client.clientId,
+			client_secret: client.clientSecret,
+			refresh_token: tokens.refreshToken,
+			grant_type: "refresh_token",
+		});
+	} catch (e) {
+		// Google ended the sign-in. Refreshing again can never work, so say so plainly.
+		if (e instanceof TokenEndpointError && isInvalidGrant(e.status, e.body)) {
+			throw new SignInEndedError(signInEndedMessage(tokens.issuedAt, Date.now()));
+		}
+		throw e;
+	}
 	return {
 		accessToken: json.access_token as string,
 		// Google normally keeps the refresh token, but may rotate it.
 		refreshToken: (json.refresh_token as string | undefined) ?? tokens.refreshToken,
 		expiresAt: Date.now() + ((json.expires_in as number) - 60) * 1000,
+		issuedAt: tokens.issuedAt,
 	};
 }
 

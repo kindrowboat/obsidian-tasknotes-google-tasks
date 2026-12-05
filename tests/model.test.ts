@@ -1,6 +1,16 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+	linkpathOf,
+	parentChange,
+	wantedParent,
+	parentAction,
+	PendingSubtaskDecision,
+	subtasksOf,
+	appendToLog,
+	SYNC_LOG_LIMIT,
+	orderMoves,
+	targetOrder,
 	dateTargets,
 	decodeGoogleNotes,
 	dueFromGoogle,
@@ -10,16 +20,25 @@ import {
 	fingerprint,
 	moveContext,
 	normaliseDue,
+	NotesTooLongError,
+	parseList,
 	pickMappedContext,
 	resolve,
 	sanitiseFilename,
 	statusFromGoogle,
 	StatusConfig,
+	stripHeadingSections,
+	extractSection,
+	replaceSection,
+	mergeExcluded,
 	taskFilename,
+	taskLinks,
 	FilenameConfig,
 	FilenameContext,
 	SyncFields,
 	GOOGLE_NOTES_LIMIT,
+	wikilinkTo,
+	withParentLink,
 } from "../src/sync/model";
 import { activeMappings, mergeLists } from "../src/sync/lists";
 
@@ -52,6 +71,16 @@ test("resolve uses modification time when both changed", () => {
 	assert.deepEqual(resolve(a, b, undefined, 100, 200), { kind: "pull" }, "no record counts as both changed");
 });
 
+test("resolve conflict policy only decides when both changed", () => {
+	const last = fingerprint(base);
+	const a = { ...base, title: "A" };
+	const b = { ...base, title: "B" };
+	assert.deepEqual(resolve(a, b, last, 100, 200, "obsidian"), { kind: "push" });
+	assert.deepEqual(resolve(a, b, last, 200, 100, "google"), { kind: "pull" });
+	assert.deepEqual(resolve(base, b, last, 200, 100, "obsidian"), { kind: "pull" }, "only Google changed");
+	assert.deepEqual(resolve(a, base, last, 100, 200, "google"), { kind: "push" }, "only Obsidian changed");
+});
+
 test("in-progress status round-trips through Google notes", () => {
 	const encoded = encodeGoogleNotes({ ...base, status: "in-progress" }, cfg);
 	assert.equal(encoded, "Oat\n\n[tasknotes: status=in-progress]");
@@ -74,11 +103,60 @@ test("Google status mapping", () => {
 	assert.equal(statusFromGoogle("needsAction", "done", cfg), "open", "reopening in Google overrides a done marker");
 });
 
-test("notes are truncated to Google's limit", () => {
+test("notes over Google's limit are refused, not truncated", () => {
 	const long = "x".repeat(GOOGLE_NOTES_LIMIT + 100);
-	const encoded = encodeGoogleNotes({ ...base, notes: long, status: "in-progress" }, cfg);
-	assert.ok(encoded.length <= GOOGLE_NOTES_LIMIT);
-	assert.equal(decodeGoogleNotes(encoded).status, "in-progress");
+	assert.throws(() => encodeGoogleNotes({ ...base, notes: long }, cfg), NotesTooLongError);
+	try {
+		encodeGoogleNotes({ ...base, title: "Buy milk", notes: long }, cfg);
+		assert.fail("expected throw");
+	} catch (e) {
+		assert.match((e as Error).message, /Buy milk/);
+		assert.match((e as Error).message, new RegExp(String(long.length)));
+	}
+});
+
+test("excluded heading sections are stripped before checking the limit", () => {
+	const notes = `Keep this.\n\n## Daybook\n${"x".repeat(GOOGLE_NOTES_LIMIT)}\n\n## Keep\nAlso kept.`;
+	assert.equal(encodeGoogleNotes({ ...base, notes }, cfg, ["Daybook"]), "Keep this.\n\n## Keep\nAlso kept.");
+	assert.throws(() => encodeGoogleNotes({ ...base, notes }, cfg), NotesTooLongError, "not stripped without the setting");
+});
+
+test("stripHeadingSections removes a heading through the next same-or-shallower one", () => {
+	const body = "Intro\n\n## Plan\nStep 1\nStep 2\n\n## Notes\nKeep this\n\n### Sub\nDeeper";
+	assert.equal(stripHeadingSections(body, ["Plan"]), "Intro\n\n## Notes\nKeep this\n\n### Sub\nDeeper");
+	assert.equal(stripHeadingSections(body, []), body, "no headings configured: unchanged");
+	assert.equal(stripHeadingSections(body, ["plan"]), stripHeadingSections(body, ["Plan"]), "case-insensitive");
+});
+
+test("extractSection returns only the first matching section's content", () => {
+	const body = "Intro\n\n## Task Description\nLine 1\nLine 2\n\n## Daybook\nPrivate stuff\n\n## Task Description\nSecond (ignored)";
+	assert.equal(extractSection(body, "Task Description"), "Line 1\nLine 2");
+	assert.equal(extractSection(body, "Missing"), "", "heading not present yet");
+	assert.equal(extractSection(body, ""), body, "no heading configured: whole body");
+});
+
+test("replaceSection rewrites only the named section, leaving the rest untouched", () => {
+	const body = "## Task Description\nOld\n\n## Daybook\nPrivate stuff";
+	assert.equal(replaceSection(body, "Task Description", "New"), "## Task Description\nNew\n## Daybook\nPrivate stuff");
+	assert.equal(replaceSection("Some local notes", "Task Description", "New"),
+		"Some local notes\n\n## Task Description\nNew", "adds the heading when it's missing");
+	assert.equal(replaceSection("", "Task Description", "New"), "## Task Description\nNew", "empty note: just the section");
+});
+
+test("mergeExcluded keeps excluded sections verbatim and replaces the rest in one place", () => {
+	const body = "Old free text\nmore of it\n\n## Daybook\nPrivate stuff\n\n## Keep too\nAlso excluded";
+	assert.equal(
+		mergeExcluded(body, ["Daybook", "Keep too"], "New free text"),
+		"New free text\n## Daybook\nPrivate stuff\n\n## Keep too\nAlso excluded",
+	);
+	assert.equal(mergeExcluded("whatever", [], "New"), "New", "no headings configured: synced content wins outright");
+	assert.equal(mergeExcluded("## Daybook\nOnly a private section", ["Daybook"], "New"),
+		"## Daybook\nOnly a private section\nNew", "nothing non-excluded to replace: content is appended");
+});
+
+test("parseList splits and trims a comma-separated setting", () => {
+	assert.deepEqual(parseList("Plan, Daybook ,, "), ["Plan", "Daybook"]);
+	assert.deepEqual(parseList(""), []);
 });
 
 test("due dates", () => {
@@ -94,6 +172,15 @@ test("contexts", () => {
 	const mapped = new Set(["home", "work"]);
 	assert.equal(pickMappedContext(["errands", "@work", "home"], mapped), "work");
 	assert.equal(pickMappedContext(["errands"], mapped), null);
+});
+
+test("taskLinks keeps every link that has a URL, in order", () => {
+	assert.deepEqual(taskLinks(undefined), []);
+	assert.deepEqual(taskLinks([]), []);
+	assert.deepEqual(
+		taskLinks([{ description: "no url" }, { link: "https://mail.google.com/x" }, { link: "https://docs.google.com/y" }]),
+		["https://mail.google.com/x", "https://docs.google.com/y"],
+	);
 });
 
 test("filenames", () => {
@@ -152,6 +239,18 @@ test("a list move swaps only the old list's context, in place", () => {
 	assert.deepEqual(moveContext(["@home"], "home", "work"), ["work"]);
 });
 
+test("wikilinkTo uses the note's basename, any folder", () => {
+	assert.equal(wikilinkTo("TaskNotes/Tasks/Buy milk.md"), "[[Buy milk]]");
+	assert.equal(wikilinkTo("Buy milk.md"), "[[Buy milk]]");
+});
+
+test("withParentLink adds a new link but never duplicates or touches others", () => {
+	assert.deepEqual(withParentLink(["[[Groceries]]"], "[[Parent]]"), ["[[Groceries]]", "[[Parent]]"]);
+	assert.equal(withParentLink(["[[Parent]]"], "[[Parent]]")[0], "[[Parent]]", "already present: unchanged");
+	const existing = ["[[Groceries]]"];
+	assert.equal(withParentLink(existing, null), existing, "no parent known: unchanged");
+});
+
 test("taskFilename follows TaskNotes' custom template", () => {
 	const ctx: FilenameContext = { title: "Buy milk", status: "open", priority: "normal", context: "home", due: "2026-11-20", scheduled: null };
 	const now = new Date(2026, 10, 16, 9, 5, 7);
@@ -169,4 +268,102 @@ test("taskFilename follows TaskNotes' custom template", () => {
 	assert.equal(taskFilename(ctx, { ...custom("_{{title}}"), storeTitleInFilename: true }, now), "Buy milk");
 	assert.equal(taskFilename(ctx, { ...custom("_{{title}}"), format: "zettel" }, now), "Buy milk");
 	assert.equal(taskFilename(ctx, custom("  "), now), "Buy milk");
+});
+
+test("subtasksOf finds direct, not-deleted subtasks, optionally only open ones", () => {
+	const tasks = [
+		{ id: "p", status: "needsAction" },
+		{ id: "a", parent: "p", status: "needsAction" },
+		{ id: "b", parent: "p", status: "completed" },
+		{ id: "c", parent: "p", status: "needsAction", deleted: true },
+		{ id: "d", parent: "other", status: "needsAction" },
+	];
+	assert.deepEqual(subtasksOf(tasks, "p", false), ["a", "b"]);
+	assert.deepEqual(subtasksOf(tasks, "p", true), ["a"]);
+});
+
+test("parentAction uses the setting, holds and records a question for ask, then uses the answer", () => {
+	const pending: Record<string, PendingSubtaskDecision> = {};
+	assert.equal(parentAction("google", pending, "p", "complete", "P"), "google");
+	assert.equal(parentAction("unnest", pending, "p", "complete", "P"), "unnest");
+	assert.deepEqual(pending, {}, "non-ask settings record nothing");
+	assert.equal(parentAction("ask", pending, "p", "complete", "P"), "hold");
+	assert.deepEqual(pending.p, { kind: "complete", title: "P" });
+	pending.p.asked = true;
+	assert.equal(parentAction("ask", pending, "p", "complete", "P"), "hold");
+	assert.equal(pending.p.asked, true, "asking again keeps the existing question");
+	pending.p.answer = "unnest";
+	assert.equal(parentAction("ask", pending, "p", "complete", "P"), "unnest");
+	assert.equal(parentAction("ask", pending, "p", "delete", "P"), "hold", "an answer for completing doesn't apply to deleting");
+	assert.deepEqual(pending.p, { kind: "delete", title: "P" });
+});
+
+test("linkpathOf reads the target of a wikilink entry only", () => {
+	assert.equal(linkpathOf("[[Buy milk]]"), "Buy milk");
+	assert.equal(linkpathOf("[[Tasks/Buy milk|milk]]"), "Tasks/Buy milk");
+	assert.equal(linkpathOf("[[Buy milk#Notes]]"), "Buy milk");
+	assert.equal(linkpathOf("plain text"), null);
+});
+
+test("wantedParent keeps a still-linked current parent, else takes the first", () => {
+	assert.equal(wantedParent(["a", "b"], "b"), "b");
+	assert.equal(wantedParent(["a", "b"], "c"), "a");
+	assert.equal(wantedParent([], "c"), null);
+});
+
+test("parentChange: first sight adopts Google, one-sided changes flow, conflicts follow the policy", () => {
+	assert.equal(parentChange("a", null, undefined, "newest"), undefined, "never tracked: never overwrite Google");
+	assert.equal(parentChange("a", "a", "b", "newest"), undefined, "already matches");
+	assert.equal(parentChange("a", null, null, "newest"), "a", "linked in Obsidian");
+	assert.equal(parentChange(null, "a", "a", "newest"), null, "link removed in Obsidian: to top level");
+	assert.equal(parentChange("a", "b", "a", "newest"), undefined, "only Google changed");
+	assert.equal(parentChange("c", "b", "a", "newest"), undefined, "both changed: Google wins under newest");
+	assert.equal(parentChange("c", "b", "a", "google"), undefined);
+	assert.equal(parentChange("c", "b", "a", "obsidian"), "c");
+});
+
+test("appendToLog keeps only runs that changed something, newest first, capped", () => {
+	assert.deepEqual(appendToLog([], { events: [], errors: [] }, 1), [], "no-op run adds nothing");
+	const one = appendToLog([], { events: ["Created in Google: A"], errors: [] }, 1);
+	assert.deepEqual(one, [{ time: 1, events: ["Created in Google: A"], errors: [] }]);
+	const err = appendToLog(one, { events: [], errors: ["x: boom"] }, 2);
+	assert.equal(err[0].time, 2);
+	assert.equal(appendToLog(err, { events: [], errors: ["x: boom"] }, 3), err, "same errors again adds nothing");
+	let log = err;
+	for (let i = 0; i < SYNC_LOG_LIMIT + 5; i++) log = appendToLog(log, { events: [`e${i}`], errors: [] }, 10 + i);
+	assert.equal(log.length, SYNC_LOG_LIMIT);
+	assert.deepEqual(log[0].events, [`e${SYNC_LOG_LIMIT + 4}`]);
+});
+
+test("targetOrder: priority weight, then date (undated last), then current order; no-note tasks last", () => {
+	assert.deepEqual(targetOrder([
+		{ id: "g", weight: null, date: null },
+		{ id: "a", weight: 2, date: "2026-12-10" },
+		{ id: "b", weight: 3, date: null },
+		{ id: "c", weight: 2, date: "2026-12-05" },
+		{ id: "d", weight: 2, date: null },
+		{ id: "e", weight: 2, date: "2026-12-05" },
+	]), ["b", "c", "e", "a", "d", "g"]);
+});
+
+test("orderMoves reaches the target with the fewest moves", () => {
+	const apply = (current: string[], moves: { id: string; previous: string | null }[]) => {
+		let list = [...current];
+		for (const m of moves) {
+			list = list.filter((x) => x !== m.id);
+			list.splice(m.previous ? list.indexOf(m.previous) + 1 : 0, 0, m.id);
+		}
+		return list;
+	};
+	assert.deepEqual(orderMoves(["a", "b", "c"], ["a", "b", "c"]), [], "already in order");
+	assert.deepEqual(orderMoves(["a", "b", "c", "d"], ["b", "c", "d", "a"]), [{ id: "a", previous: "d" }], "one task to the bottom is one move");
+	for (const [cur, tgt] of [
+		[["a", "b", "c", "d", "e"], ["e", "d", "c", "b", "a"]],
+		[["c", "a", "e", "b", "d"], ["a", "b", "c", "d", "e"]],
+		[["b", "a"], ["a", "b"]],
+	]) {
+		const moves = orderMoves(cur, tgt);
+		assert.deepEqual(apply(cur, moves), tgt);
+	}
+	assert.equal(orderMoves(["c", "a", "e", "b", "d"], ["a", "b", "c", "d", "e"]).length, 2);
 });

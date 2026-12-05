@@ -9,6 +9,7 @@
     "build": "tsc --noEmit && node esbuild.config.mjs production",
     "package": "npm run build && node scripts/package.mjs",
     "test": "tsx --test tests/*.test.ts",
+    "test:integration": "tsx --tsconfig it/tsconfig.json it/sync.it.ts",
     "version": "node scripts/version-bump.mjs && git add manifest.json versions.json",
     "publish-plugin": "node scripts/publish.mjs"
   },
